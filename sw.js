@@ -1,8 +1,8 @@
 /* إدارة مدرسة الدهانات — Service Worker */
-const CACHE = 'glc-admin-v1';
+const CACHE = 'glc-admin-v2';
 const PRECACHE = [
   './', './index.html', './styles.css', './app.js', './manifest.json',
-  './zxing.min.js',
+  './zxing.min.js', './zxing-wasm.js',
   './icon-192.png', './icon-512.png', './icon-512-maskable.png'
 ];
 

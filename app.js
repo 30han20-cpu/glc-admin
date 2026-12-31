@@ -683,8 +683,16 @@ let camLoop = null;
 let camRunning = false;
 let lastScanAt = 0;
 let currentResult = null;
-let scanMode = 'id';           // 'id' = باركود ضهر البطاقة (خطي) | 'card' = QR كارت الدعوة
+let scanMode = 'id';           // 'id' = باركود ضهر البطاقة (PDF417) | 'card' = QR كارت الدعوة
+let scanBusy = false;          // فيه قراءة شغالة دلوقتي
 
+/* صيغ الباركود اللي الماسح بيدور عليها — zxing-cpp (WASM) بيفهم PDF417 كويس */
+const WASM_FORMATS = {
+  id: ['PDF417', 'CompactPDF417', 'MicroPDF417', 'Code128', 'Code39', 'Code93', 'ITF', 'Codabar', 'EAN13', 'EAN8'],
+  card: ['QRCode', 'MicroQRCode', 'DataMatrix', 'Aztec', 'PDF417']
+};
+
+/* الصيغ القديمة (zxing-js) — خطة بديلة لو ملف الماسح الجديد مش اتحمّل */
 function modeFormats(mode) {
   if (mode === 'card') {
     return [ZXing.BarcodeFormat.QR_CODE, ZXing.BarcodeFormat.DATA_MATRIX, ZXing.BarcodeFormat.PDF_417];
@@ -697,6 +705,77 @@ function modeFormats(mode) {
   ];
 }
 
+function wasmScanner() {
+  try {
+    if (typeof GLCZXing !== 'undefined' && GLCZXing && typeof GLCZXing.readBarcodes === 'function') return GLCZXing;
+  } catch (e) { /* مش متاح */ }
+  return null;
+}
+
+/* يقرا باركود من canvas: PDF417 وQR وغيرهم عبر zxing-cpp، ويرجع {text, format} أو null */
+async function decodeCanvas(canvas, mode) {
+  const lib = wasmScanner();
+  if (lib) {
+    try {
+      const img = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+      const res = await lib.readBarcodes(img, {
+        formats: WASM_FORMATS[mode] || WASM_FORMATS.id,
+        tryHarder: true, tryRotate: true, tryInvert: true, tryDownscale: true,
+        maxNumberOfSymbols: 1
+      });
+      const hit = (res || []).filter(r => r && r.text && r.isValid !== false)[0];
+      if (hit) return { text: hit.text, format: hit.format || '' };
+      return null;
+    } catch (e) { /* نكمل بالخطة القديمة */ }
+  }
+  try {
+    const reader = new ZXing.MultiFormatReader();
+    const hints = new Map();
+    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, modeFormats(mode));
+    reader.setHints(hints);
+    const source = new ZXing.HTMLCanvasElementLuminanceSource(canvas);
+    const bitmap = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(source));
+    const result = reader.decode(bitmap, hints);
+    if (result && result.getText()) return { text: result.getText(), format: '' };
+  } catch (e) { /* NotFound */ }
+  return null;
+}
+
+/* منطقة الإطار اللي على الشاشة محوّلة لإحداثيات الفيديو الحقيقية (الفيديو معروض object-fit: cover) */
+function frameRegionPx(video) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const fallback = { x: Math.round(vw * 0.04), y: Math.round(vh * 0.28), w: Math.round(vw * 0.92), h: Math.round(vh * 0.44) };
+  const frame = $('#scan-frame');
+  const wrap = $('#scan-wrap');
+  if (!frame || !wrap || !vw || !vh) return fallback;
+  const fr = frame.getBoundingClientRect();
+  const wr = wrap.getBoundingClientRect();
+  if (!wr.width || !wr.height) return fallback;
+  const scale = Math.max(wr.width / vw, wr.height / vh);
+  const cropX = (vw * scale - wr.width) / 2;
+  const cropY = (vh * scale - wr.height) / 2;
+  const pad = 0.08; // هامش حوالين الإطار
+  const w = fr.width / scale;
+  const h = fr.height / scale;
+  const px = Math.max(0, Math.round((fr.left - wr.left + cropX) / scale - w * pad));
+  const py = Math.max(0, Math.round((fr.top - wr.top + cropY) / scale - h * pad));
+  const pw = Math.min(vw - px, Math.round(w * (1 + pad * 2)));
+  const ph = Math.min(vh - py, Math.round(h * (1 + pad * 2)));
+  if (pw < 40 || ph < 40) return fallback;
+  return { x: px, y: py, w: pw, h: ph };
+}
+
+/* يرسم جزء من الفيديو على canvas بمقياس تكبير */
+function drawRegion(video, canvas, region, upscale) {
+  const s = upscale || 1;
+  canvas.width = Math.max(1, Math.round(region.w * s));
+  canvas.height = Math.max(1, Math.round(region.h * s));
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(video, region.x, region.y, region.w, region.h, 0, 0, canvas.width, canvas.height);
+}
+
 function viewScan() {
   $('#view').innerHTML = `
     <div class="h1">التحضير بالباركود</div>
@@ -705,7 +784,7 @@ function viewScan() {
       <span class="chip ${scanMode === 'card' ? 'on' : ''}" data-mode="card">QR الكارت</span>
     </div>
     <div class="sub" style="margin-bottom:10px" id="scan-help">${scanMode === 'id'
-      ? 'وجّه الكاميرا على الباركود المستطيل اللي على ضهر البطاقة — هيقرا الرقم القومي.'
+      ? 'وجّه الكاميرا على الباركود المستطيل (PDF417) اللي على ضهر البطاقة — هيقرا الرقم القومي.'
       : 'وجّه الكاميرا على الـQR المربع اللي على كارت الدعوة — هيقرا كود الحجز.'}</div>
     <div class="scan-wrap" id="scan-wrap">
       <video id="scan-video" playsinline muted autoplay></video>
@@ -744,19 +823,35 @@ async function startCamera() {
   const video = $('#scan-video');
   if (!video) return;
   const tip = $('#scan-tip');
-  try {
-    camStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-      audio: false
-    });
-    video.srcObject = camStream;
-    await video.play();
-    if (tip) tip.textContent = scanMode === 'id' ? 'وجّه الباركود المستطيل جوه الإطار' : 'وجّه الـQR جوه المربع';
-    startDecodeLoop(video);
-  } catch (err) {
+  const tries = [
+    { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
+    { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+    { video: { facingMode: { ideal: 'environment' } }, audio: false }
+  ];
+  camStream = null;
+  for (const c of tries) {
+    try { camStream = await navigator.mediaDevices.getUserMedia(c); break; } catch (e) { camStream = null; }
+  }
+  if (!camStream) {
     if (tip) tip.textContent = 'تعذّر تشغيل الكاميرا';
     toast('الكاميرا مش متاحة. استخدم صورة الباركود أو الإدخال اليدوي.', 'bad');
+    return;
   }
+  // فوكس مستمر لو الجهاز بيدعمه — مهم لباركود PDF417 الصغير
+  try {
+    const track = camStream.getVideoTracks()[0];
+    const caps = (track && track.getCapabilities && track.getCapabilities()) || {};
+    const adv = [];
+    if (caps.focusMode && caps.focusMode.indexOf('continuous') >= 0) adv.push({ focusMode: 'continuous' });
+    if (caps.width && caps.width.max && caps.width.max >= 1920 && video.videoWidth < 1920) {
+      adv.push({ width: 1920 });
+    }
+    if (adv.length) await track.applyConstraints({ advanced: adv });
+  } catch (e) { /* مش مشكلة */ }
+  video.srcObject = camStream;
+  try { await video.play(); } catch (e) { /* autoplay */ }
+  if (tip) tip.textContent = scanMode === 'id' ? 'وجّه الباركود المستطيل جوه الإطار — PDF417' : 'وجّه الـQR جوه المربع';
+  startDecodeLoop(video);
 }
 
 function stopCamera() {
@@ -770,31 +865,18 @@ function stopCamera() {
 }
 
 function startDecodeLoop(video) {
-  const reader = new ZXing.MultiFormatReader();
-  const hints = new Map();
-  hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-  hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, modeFormats(scanMode));
-  reader.setHints(hints);
-
   const canvas = document.createElement('canvas');
   camRunning = true;
+  let pass = 0;
 
   const tick = () => {
     if (!camRunning || !camStream) return;
-    if (video.readyState >= 2 && video.videoWidth) {
+    if (!scanBusy && video.readyState >= 2 && video.videoWidth) {
       const now = Date.now();
-      if (now - lastScanAt > 180) {
+      if (now - lastScanAt > 200) {
         lastScanAt = now;
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        try {
-          const source = new ZXing.HTMLCanvasElementLuminanceSource(canvas);
-          const bitmap = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(source));
-          const result = reader.decode(bitmap, hints);
-          if (result && result.getText()) onScannedText(result.getText());
-        } catch (e) { /* NotFoundException: نكمل */ }
+        pass++;
+        scanOneFrame(video, canvas, pass);
       }
     }
     camLoop = requestAnimationFrame(tick);
@@ -802,24 +884,60 @@ function startDecodeLoop(video) {
   camLoop = requestAnimationFrame(tick);
 }
 
+async function scanOneFrame(video, canvas, pass) {
+  if (scanBusy) return;
+  scanBusy = true;
+  try {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    // ١) منطقة الإطار، مكبّرة لو صغيرة — PDF417 محتاج دقة
+    const region = frameRegionPx(video);
+    drawRegion(video, canvas, region, region.w < 1100 ? 2 : 1);
+    let hit = await decodeCanvas(canvas, scanMode);
+    // ٢) الصورة كاملة كل تالت لقطة (لو الباركود طلع بره الإطار)
+    if (!hit && pass % 3 === 0) {
+      drawRegion(video, canvas, { x: 0, y: 0, w: vw, h: vh }, 1);
+      hit = await decodeCanvas(canvas, scanMode);
+    }
+    if (hit && hit.text) {
+      const tip = $('#scan-tip');
+      if (tip) tip.textContent = 'تمت القراءة: ' + (hit.format || 'باركود');
+      onScannedText(hit.text);
+    }
+  } catch (e) { /* نكمل */ } finally { scanBusy = false; }
+}
+
 function decodeImageBlob(blob) {
   const url = URL.createObjectURL(blob);
   const img = new Image();
-  img.onload = () => {
+  img.onload = async () => {
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
     const canvas = document.createElement('canvas');
-    canvas.width = img.width; canvas.height = img.height;
-    canvas.getContext('2d').drawImage(img, 0, 0);
-    URL.revokeObjectURL(url);
-    const reader = new ZXing.MultiFormatReader();
-    const hints = new Map();
-    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, modeFormats(scanMode));
+    const draw = (sx, sy, sw, sh, scale) => {
+      canvas.width = Math.max(1, Math.round(sw * scale));
+      canvas.height = Math.max(1, Math.round(sh * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    };
+    let hit = null;
     try {
-      const source = new ZXing.HTMLCanvasElementLuminanceSource(canvas);
-      const bitmap = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(source));
-      const result = reader.decode(bitmap, hints);
-      if (result && result.getText()) { onScannedText(result.getText()); return; }
-    } catch (e) { /* fallthrough */ }
+      draw(0, 0, w, h, 1);
+      hit = await decodeCanvas(canvas, scanMode);
+      if (!hit) {
+        const cw = w * 0.92, ch = h * 0.6;
+        const scale = Math.min(3, Math.max(1, 2200 / Math.max(1, cw)));
+        draw(w * 0.04, h * 0.2, cw, ch, scale);
+        hit = await decodeCanvas(canvas, scanMode);
+      }
+      if (!hit && scanMode === 'id') {
+        // محاولة بصيغة QR كمان لو المستخدم مصوّر كارت مش بطاقة
+        draw(0, 0, w, h, 1);
+        hit = await decodeCanvas(canvas, 'card');
+      }
+    } catch (e) { hit = null; }
+    URL.revokeObjectURL(url);
+    if (hit && hit.text) { onScannedText(hit.text); return; }
     toast('مقدرتش أقرا الباركود من الصورة. جرّب صورة أوضح أو أدخل الرقم يدوي.', 'warn');
   };
   img.onerror = () => { URL.revokeObjectURL(url); toast('تعذّر فتح الصورة', 'bad'); };
