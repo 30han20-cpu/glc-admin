@@ -25,7 +25,7 @@ jobs:
       - name: Prepare web assets
         run: |
           mkdir -p www
-          cp index.html app.js styles.css zxing.min.js manifest.json sw.js www/
+          cp index.html app.js styles.css zxing.min.js zxing-wasm.js manifest.json sw.js www/
           cp icon-192.png icon-512.png icon-512-maskable.png www/
 
       - name: Init Capacitor
@@ -41,6 +41,13 @@ jobs:
           sed -i 's|<application|<uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application|' "$M"
           S=android/app/src/main/res/values/strings.xml
           if [ -f "$S" ]; then sed -i 's|<string name="app_name">[^<]*</string>|<string name="app_name">إدارة المدرسة</string>|' "$S"; fi
+
+      - name: Bump app version
+        run: |
+          G=android/app/build.gradle
+          sed -i 's/versionCode 1$/versionCode 2/' "$G"
+          sed -i 's/versionName "1.0"/versionName "1.1"/' "$G"
+          grep -E 'version(Code|Name)' "$G" | head -4
 
       - name: Build APK
         run: |
@@ -66,7 +73,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path desktop\web | Out-Null
-          Copy-Item index.html,app.js,styles.css,zxing.min.js,manifest.json,sw.js,icon-192.png,icon-512.png,icon-512-maskable.png -Destination desktop\web
+          Copy-Item index.html,app.js,styles.css,zxing.min.js,zxing-wasm.js,manifest.json,sw.js,icon-192.png,icon-512.png,icon-512-maskable.png -Destination desktop\web
 
       - name: Build Windows installer
         working-directory: desktop
@@ -92,12 +99,22 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1
-          name: GLC Admin v1
+          tag_name: v1.1
+          name: GLC Admin v1.1 — إصلاح قراءة باركود البطاقة
           body: |
-            أبلكيشن إدارة مدرسة الدهانات — نسخة 1
+            أبلكيشن إدارة مدرسة الدهانات — نسخة 1.1
+            - إصلاح قراءة باركود البطاقة (PDF417) على ضهر البطاقة المصرية
+            - مسح أسرع وأدق للكارت QR زي ما هو
             - APK لأندرويد
             - مثبّت ويندوز (exe)
           files: |
             dist/glc-admin-apk/app-debug.apk
             dist/glc-admin-exe/*.exe
+
+      - name: Keep the old v1 link up to date
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v1 dist/glc-admin-apk/app-debug.apk --clobber || true
+          gh release upload v1 dist/glc-admin-exe/*.exe --clobber || true
